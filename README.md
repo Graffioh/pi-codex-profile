@@ -1,50 +1,36 @@
 # pi-codex-profile
 
-Simple Codex profile extension for [pi coding agent](https://github.com/badlogic/pi-mono/).
+Codex performance profile for [pi coding agent](https://github.com/badlogic/pi-mono/).
 
-It gives you two things:
+No command needed: once the extension is loaded (`/reload`), it works automatically when your active model is Codex.
 
-1. A `/codex-mode` command to quickly switch to the best available Codex model and set thinking level. (it is applied anyway after `/reload`)
-2. An `apply_patch` tool compatible with Codex-style patch format (`*** Begin Patch`, `*** Update File`, etc).
+## What it improves
+
+### 1) Codex operating profile (auto-injected)
+When a Codex model is active, the extension appends a comprehensive Codex profile to the system prompt.
+
+It includes high-impact guidance adapted from the Codex Prompting Guide:
+- tool-first behavior (prefer dedicated tools, `rg` for search)
+- autonomy and persistence (ship end-to-end, avoid plan-only)
+- cleaner editing workflow (batch edits, preserve user changes)
+- safer behavior (avoid destructive git commands)
+- verification and concise final responses
+
+UI status shows when active: `Codex profile: ON`.
+
+### 2) `apply_patch` tool
+Adds a Codex-style `apply_patch` tool to handle patches like:
+- `*** Add File:`
+- `*** Update File:` (with optional `*** Move to:`)
+- `*** Delete File:`
+
+The parser/patching flow is aligned with the OpenAI cookbook `apply_patch` format and behavior.
 
 ## Install
 
 ```bash
 pi install npm:pi-codex-profile
 ```
-
-## What it does
-
-### 1) `/codex-mode` command
-
-Usage:
-
-```bash
-/codex-mode
-/codex-mode medium
-/codex-mode high
-/codex-mode xhigh
-```
-
-Behavior:
-- Tries these models in order: `gpt-5.3-codex`, `gpt-5.2-codex`, `gpt-5.1-codex-max`
-- Sets thinking level (`high` by default)
-- Shows status in the UI: `Codex profile: ON`
-
-### 2) Codex quality profile
-
-Based on this: https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide
-
-When a Codex model is active, the extension appends a short quality profile to the system prompt (focused edits, safe parallelism, verification before finishing, etc).
-
-### 3) `apply_patch` tool
-
-Adds a tool named `apply_patch` so Codex-style patches can be applied directly.
-
-Supported operations:
-- `*** Add File:`
-- `*** Update File:` (including `*** Move to:`)
-- `*** Delete File:`
 
 ## Example patch
 
@@ -56,6 +42,11 @@ Supported operations:
 +new line
 *** End Patch
 ```
+
+## Notes
+
+- Works only when the current model is recognized as Codex.
+- Paths are restricted to the current working directory (no absolute paths).
 
 ## License
 

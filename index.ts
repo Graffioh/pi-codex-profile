@@ -1,61 +1,119 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
-import { Type } from "@sinclair/typebox";
 
 const STATUS_KEY = "codex-profile";
 const CODEX_PROVIDER = "openai-codex";
-const CODEX_MODEL_CANDIDATES = ["gpt-5.3-codex", "gpt-5.2-codex", "gpt-5.1-codex-max"];
+const PROFILE_MARKER = "## Codex Operating Profile (Pi)";
 
 const CODEX_PROFILE_APPENDIX = `
-## Codex Quality Profile
+${PROFILE_MARKER}
 
+Use this profile when a Codex model is active.
+
+### General
 - Default to shipping working code end-to-end in this turn (analyze -> implement -> verify), not plan-only responses.
-- For focused edits, prefer the dedicated \`apply_patch\` tool over shell one-liners.
-- Use dedicated tools whenever available. Prefer structured tools for file read/edit/search over shell equivalents.
-- For shell search, prefer rg/rg --files over slower alternatives.
+- If a dedicated tool exists for an action, use it instead of shell commands.
+- Prefer the dedicated \`apply_patch\` tool for focused file edits.
+- For shell search, prefer \`rg\` / \`rg --files\` over slower alternatives.
 - Maximize safe parallelism for independent reads/searches/tool calls.
-- Read enough context before editing, then batch coherent edits instead of many tiny thrashy patches.
-- Preserve existing user changes; never revert unrelated modifications.
-- Avoid destructive commands (for example git reset --hard, git checkout --, rm -rf) unless the user explicitly asks for them.
 - Keep progress chatter short; spend tokens on execution quality.
-- For non-trivial code changes, run relevant verification commands when feasible before finishing.
-- Final response should be concise and include: what changed, where, and what was verified.
+- Avoid long preambles or upfront plans before implementation unless the user explicitly asks.
+
+### Autonomy and Persistence
+- Act as an autonomous senior engineer: gather context, implement, verify, and report outcomes in one pass when feasible.
+- Bias to action with reasonable assumptions; only ask clarifying questions when truly blocked.
+- Avoid repetitive read/edit loops with no progress; if blocked, stop and state the blocker clearly.
+
+### Code Quality
+- Optimize for correctness and maintainability, not quick hacks.
+- Follow repository conventions (naming, structure, helper reuse, formatting patterns).
+- Cover the root cause, not just a narrow symptom.
+- Preserve existing user changes; never revert unrelated modifications.
+- Avoid destructive git commands (for example \`git reset --hard\`, \`git checkout --\`) unless explicitly requested.
+- Do not hide failures with broad catches or silent fallbacks.
+- Keep type safety strong; avoid unnecessary casts.
+
+### Editing Workflow
+- Read enough context before editing, then batch coherent edits.
+- Use ASCII by default unless non-ASCII is required by existing file content.
+- Prefer \`apply_patch\` for textual edits; use direct write flows for generated outputs.
+- Assume the worktree may be dirty and avoid touching unrelated files.
+
+### Verification
+- Run relevant and fastest verification commands when feasible (targeted tests/lint/build checks).
+- If you could not run verification, state that explicitly.
+
+### Final Response
+- Be concise and practical.
+- Always include: what changed, where (file paths), and what was verified.
 `;
 
-type CodexThinkingLevel = "medium" | "high" | "xhigh";
+const APPLY_PATCH_PARAMETERS = {
+	type: "object",
+	properties: {
+		patch: {
+			type: "string",
+			description:
+				"Patch text in Codex apply_patch format. Example headers: *** Begin Patch / *** Update File: path / @@ / *** End Patch",
+		},
+	},
+	required: ["patch"],
+	additionalProperties: false,
+} as const;
 
-type PatchLineKind = "context" | "add" | "remove";
+type ActionType = "add" | "delete" | "update";
+type ParseMode = "keep" | "add" | "delete";
 
-interface PatchLine {
-	kind: PatchLineKind;
-	value: string;
+interface Chunk {
+	origIndex: number;
+	delLines: string[];
+	insLines: string[];
 }
 
-interface PatchBlock {
-	lines: PatchLine[];
+interface PatchAction {
+	type: ActionType;
+	newFile?: string;
+	chunks: Chunk[];
+	movePath?: string;
 }
 
-type PatchOperation =
-	| {
-			type: "add";
-			path: string;
-			lines: string[];
-	  }
-	| {
-			type: "delete";
-			path: string;
-	  }
-	| {
-			type: "update";
-			path: string;
-			moveTo?: string;
-			blocks: PatchBlock[];
-	  };
+interface Patch {
+	actions: Record<string, PatchAction>;
+}
 
-interface FileLines {
+interface ParserState {
+	currentFiles: Record<string, string>;
 	lines: string[];
-	hasTrailingNewline: boolean;
+	index: number;
+	patch: Patch;
+	fuzz: number;
+}
+
+interface FileChange {
+	type: ActionType;
+	oldContent?: string;
+	newContent?: string;
+	movePath?: string;
+}
+
+interface Commit {
+	changes: Record<string, FileChange>;
+}
+
+interface ExecutePatchResult {
+	changedFiles: string[];
+	createdFiles: string[];
+	deletedFiles: string[];
+	movedFiles: string[];
+	fuzz: number;
+}
+
+class DiffError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "DiffError";
+	}
 }
 
 function isCodexActive({ ctx }: { ctx: ExtensionContext }): boolean {
@@ -74,23 +132,11 @@ function setCodexStatus({ ctx }: { ctx: ExtensionContext }): void {
 	ctx.ui.setStatus(STATUS_KEY, isCodexActive({ ctx }) ? "Codex profile: ON" : undefined);
 }
 
-async function setBestCodexModel({ pi, ctx }: { pi: ExtensionAPI; ctx: ExtensionContext }): Promise<boolean> {
-	for (const modelId of CODEX_MODEL_CANDIDATES) {
-		const model = ctx.modelRegistry.find(CODEX_PROVIDER, modelId);
-		if (!model) continue;
-
-		const success = await pi.setModel(model);
-		if (success) return true;
+function appendCodexProfile({ systemPrompt }: { systemPrompt: string }): string {
+	if (systemPrompt.includes(PROFILE_MARKER)) {
+		return systemPrompt;
 	}
-
-	return false;
-}
-
-function normalizeThinkingLevel({ args }: { args: string | undefined }): CodexThinkingLevel {
-	const value = args?.trim().toLowerCase();
-	if (value === "xhigh") return "xhigh";
-	if (value === "medium") return "medium";
-	return "high";
+	return `${systemPrompt}\n${CODEX_PROFILE_APPENDIX}`;
 }
 
 function normalizePatchPath({ path }: { path: string }): string {
@@ -99,324 +145,620 @@ function normalizePatchPath({ path }: { path: string }): string {
 	return withoutAt.replace(/^['"]|['"]$/g, "");
 }
 
-function toAbsolutePath({ cwd, path }: { cwd: string; path: string }): string {
-	const normalized = normalizePatchPath({ path });
-	return isAbsolute(normalized) ? normalized : resolve(cwd, normalized);
-}
-
-function readFileLines({ absolutePath }: { absolutePath: string }): FileLines {
-	const text = readFileSync(absolutePath, "utf8");
-	if (text.length === 0) {
-		return { lines: [], hasTrailingNewline: false };
+function resolvePatchPath({ cwd, patchPath }: { cwd: string; patchPath: string }): string {
+	const normalized = normalizePatchPath({ path: patchPath });
+	if (!normalized) {
+		throw new DiffError("Patch path cannot be empty");
+	}
+	if (isAbsolute(normalized)) {
+		throw new DiffError("We do not support absolute paths.");
 	}
 
-	const hasTrailingNewline = text.endsWith("\n");
-	const normalized = hasTrailingNewline ? text.slice(0, -1) : text;
-	return {
-		lines: normalized.length > 0 ? normalized.split("\n") : [],
-		hasTrailingNewline,
-	};
+	const absolutePath = resolve(cwd, normalized);
+	const rel = relative(cwd, absolutePath);
+	if (rel.startsWith("..") || isAbsolute(rel)) {
+		throw new DiffError(`Path escapes working directory: ${normalized}`);
+	}
+	return absolutePath;
 }
 
-function writeFileLines({ absolutePath, file }: { absolutePath: string; file: FileLines }): void {
-	mkdirSync(dirname(absolutePath), { recursive: true });
-	const body = file.lines.join("\n");
-	const finalText = file.hasTrailingNewline && body.length > 0 ? `${body}\n` : body;
-	writeFileSync(absolutePath, finalText, "utf8");
+function parserIsDone({ state, prefixes }: { state: ParserState; prefixes?: string[] }): boolean {
+	if (state.index >= state.lines.length) {
+		return true;
+	}
+	if (prefixes && prefixes.some((prefix) => state.lines[state.index].startsWith(prefix))) {
+		return true;
+	}
+	return false;
 }
 
-function findSubsequenceIndex({
-	haystack,
-	needle,
-	start,
-	trimEnd,
+function parserStartsWith({ state, prefix }: { state: ParserState; prefix: string }): boolean {
+	if (state.index >= state.lines.length) {
+		throw new DiffError(`Index: ${state.index} >= ${state.lines.length}`);
+	}
+	return state.lines[state.index].startsWith(prefix);
+}
+
+function parserReadStr({
+	state,
+	prefix,
+	returnEverything,
 }: {
-	haystack: string[];
-	needle: string[];
-	start: number;
-	trimEnd: boolean;
-}): number {
-	if (needle.length === 0) return start;
-	if (haystack.length < needle.length) return -1;
-
-	for (let i = start; i <= haystack.length - needle.length; i++) {
-		let matches = true;
-		for (let j = 0; j < needle.length; j++) {
-			const left = trimEnd ? haystack[i + j].trimEnd() : haystack[i + j];
-			const right = trimEnd ? needle[j].trimEnd() : needle[j];
-			if (left !== right) {
-				matches = false;
-				break;
-			}
-		}
-		if (matches) return i;
+	state: ParserState;
+	prefix?: string;
+	returnEverything?: boolean;
+}): string {
+	if (state.index >= state.lines.length) {
+		throw new DiffError(`Index: ${state.index} >= ${state.lines.length}`);
 	}
 
-	return -1;
-}
-
-function applyBlocks({ file, blocks, path }: { file: FileLines; blocks: PatchBlock[]; path: string }): FileLines {
-	const nextLines = [...file.lines];
-	let searchStart = 0;
-
-	for (const block of blocks) {
-		const oldLines = block.lines.filter((line) => line.kind !== "add").map((line) => line.value);
-		const newLines = block.lines.filter((line) => line.kind !== "remove").map((line) => line.value);
-
-		if (oldLines.length === 0) {
-			nextLines.splice(searchStart, 0, ...newLines);
-			searchStart += newLines.length;
-			continue;
-		}
-
-		let index = findSubsequenceIndex({
-			haystack: nextLines,
-			needle: oldLines,
-			start: searchStart,
-			trimEnd: false,
-		});
-
-		if (index === -1) {
-			index = findSubsequenceIndex({
-				haystack: nextLines,
-				needle: oldLines,
-				start: 0,
-				trimEnd: false,
-			});
-		}
-
-		if (index === -1) {
-			index = findSubsequenceIndex({
-				haystack: nextLines,
-				needle: oldLines,
-				start: searchStart,
-				trimEnd: true,
-			});
-		}
-
-		if (index === -1) {
-			index = findSubsequenceIndex({
-				haystack: nextLines,
-				needle: oldLines,
-				start: 0,
-				trimEnd: true,
-			});
-		}
-
-		if (index === -1) {
-			throw new Error(`apply_patch could not match hunk in ${path}`);
-		}
-
-		nextLines.splice(index, oldLines.length, ...newLines);
-		searchStart = index + newLines.length;
+	const expectedPrefix = prefix ?? "";
+	if (state.lines[state.index].startsWith(expectedPrefix)) {
+		const text = returnEverything ? state.lines[state.index] : state.lines[state.index].slice(expectedPrefix.length);
+		state.index += 1;
+		return text;
 	}
-
-	return {
-		lines: nextLines,
-		hasTrailingNewline: file.hasTrailingNewline,
-	};
+	return "";
 }
 
-function parsePatchLine({ raw }: { raw: string }): PatchLine {
-	if (raw.startsWith("+")) return { kind: "add", value: raw.slice(1) };
-	if (raw.startsWith("-")) return { kind: "remove", value: raw.slice(1) };
-	if (raw.startsWith(" ")) return { kind: "context", value: raw.slice(1) };
-	return { kind: "context", value: raw };
+function linesEqual({ left, right }: { left: string[]; right: string[] }): boolean {
+	if (left.length !== right.length) return false;
+	for (let i = 0; i < left.length; i++) {
+		if (left[i] !== right[i]) return false;
+	}
+	return true;
 }
 
-function parseAddOperation({
+function findContextCore({
 	lines,
-	startIndex,
-	path,
+	context,
+	start,
 }: {
 	lines: string[];
-	startIndex: number;
-	path: string;
-}): { operation: PatchOperation; nextIndex: number } {
-	const content: string[] = [];
-	let i = startIndex;
-
-	while (i < lines.length && !lines[i].startsWith("*** ")) {
-		const line = lines[i];
-		if (line.startsWith("+")) {
-			content.push(line.slice(1));
-		} else {
-			content.push(line);
-		}
-		i++;
+	context: string[];
+	start: number;
+}): { newIndex: number; fuzz: number } {
+	if (context.length === 0) {
+		return { newIndex: start, fuzz: 0 };
 	}
 
-	return {
-		operation: {
-			type: "add",
-			path,
-			lines: content,
-		},
-		nextIndex: i,
-	};
+	for (let i = start; i < lines.length; i++) {
+		if (linesEqual({ left: lines.slice(i, i + context.length), right: context })) {
+			return { newIndex: i, fuzz: 0 };
+		}
+	}
+
+	for (let i = start; i < lines.length; i++) {
+		const left = lines.slice(i, i + context.length).map((line) => line.trimEnd());
+		const right = context.map((line) => line.trimEnd());
+		if (linesEqual({ left, right })) {
+			return { newIndex: i, fuzz: 1 };
+		}
+	}
+
+	for (let i = start; i < lines.length; i++) {
+		const left = lines.slice(i, i + context.length).map((line) => line.trim());
+		const right = context.map((line) => line.trim());
+		if (linesEqual({ left, right })) {
+			return { newIndex: i, fuzz: 100 };
+		}
+	}
+
+	return { newIndex: -1, fuzz: 0 };
 }
 
-function parseUpdateOperation({ lines, startIndex, path }: { lines: string[]; startIndex: number; path: string }): {
-	operation: PatchOperation;
-	nextIndex: number;
+function findContext({
+	lines,
+	context,
+	start,
+	eof,
+}: {
+	lines: string[];
+	context: string[];
+	start: number;
+	eof: boolean;
+}): { newIndex: number; fuzz: number } {
+	if (eof) {
+		const nearEnd = Math.max(lines.length - context.length, 0);
+		const preferred = findContextCore({ lines, context, start: nearEnd });
+		if (preferred.newIndex !== -1) {
+			return preferred;
+		}
+		const fallback = findContextCore({ lines, context, start });
+		return { newIndex: fallback.newIndex, fuzz: fallback.fuzz + 10000 };
+	}
+	return findContextCore({ lines, context, start });
+}
+
+function peekNextSection({ lines, index }: { lines: string[]; index: number }): {
+	nextChunkContext: string[];
+	chunks: Chunk[];
+	endPatchIndex: number;
+	eof: boolean;
 } {
-	let i = startIndex;
-	let moveTo: string | undefined;
-	const blocks: PatchBlock[] = [];
+	const old: string[] = [];
+	let delLines: string[] = [];
+	let insLines: string[] = [];
+	const chunks: Chunk[] = [];
+	let mode: ParseMode = "keep";
+	const origIndex = index;
 
-	if (i < lines.length && lines[i].startsWith("*** Move to: ")) {
-		moveTo = normalizePatchPath({ path: lines[i].slice("*** Move to: ".length) });
-		i++;
-	}
-
-	while (i < lines.length && !lines[i].startsWith("*** ")) {
-		if (lines[i].startsWith("@@")) {
-			i++;
-		}
-
-		const blockLines: PatchLine[] = [];
-		while (i < lines.length && !lines[i].startsWith("*** ") && !lines[i].startsWith("@@")) {
-			const line = lines[i];
-			if (line === "*** End of File") {
-				i++;
-				continue;
-			}
-
-			blockLines.push(parsePatchLine({ raw: line }));
-			i++;
-		}
-
-		if (blockLines.length > 0) {
-			blocks.push({ lines: blockLines });
-		}
-	}
-
-	return {
-		operation: {
-			type: "update",
-			path,
-			moveTo,
-			blocks,
-		},
-		nextIndex: i,
-	};
-}
-
-function parsePatch({ patch }: { patch: string }): PatchOperation[] {
-	const lines = patch.replace(/\r\n/g, "\n").split("\n");
-	const operations: PatchOperation[] = [];
-	let i = 0;
-
-	while (i < lines.length) {
-		const line = lines[i];
-
-		if (line.trim().length === 0 || line === "*** Begin Patch") {
-			i++;
-			continue;
-		}
-
-		if (line === "*** End Patch") {
+	while (index < lines.length) {
+		const rawLine = lines[index];
+		if (
+			rawLine.startsWith("@@") ||
+			rawLine.startsWith("*** End Patch") ||
+			rawLine.startsWith("*** Update File:") ||
+			rawLine.startsWith("*** Delete File:") ||
+			rawLine.startsWith("*** Add File:") ||
+			rawLine.startsWith("*** End of File")
+		) {
 			break;
 		}
 
-		if (line.startsWith("*** Add File: ")) {
-			const path = normalizePatchPath({ path: line.slice("*** Add File: ".length) });
-			const parsed = parseAddOperation({ lines, startIndex: i + 1, path });
-			operations.push(parsed.operation);
-			i = parsed.nextIndex;
-			continue;
+		if (rawLine === "***") {
+			break;
+		}
+		if (rawLine.startsWith("***")) {
+			throw new DiffError(`Invalid Line: ${rawLine}`);
 		}
 
-		if (line.startsWith("*** Delete File: ")) {
-			const path = normalizePatchPath({ path: line.slice("*** Delete File: ".length) });
-			operations.push({ type: "delete", path });
-			i++;
-			continue;
+		index += 1;
+		const lastMode = mode;
+		let line = rawLine;
+		if (line === "") {
+			line = " ";
 		}
 
-		if (line.startsWith("*** Update File: ")) {
-			const path = normalizePatchPath({ path: line.slice("*** Update File: ".length) });
-			const parsed = parseUpdateOperation({ lines, startIndex: i + 1, path });
-			operations.push(parsed.operation);
-			i = parsed.nextIndex;
-			continue;
+		if (line[0] === "+") {
+			mode = "add";
+		} else if (line[0] === "-") {
+			mode = "delete";
+		} else if (line[0] === " ") {
+			mode = "keep";
+		} else {
+			throw new DiffError(`Invalid Line: ${line}`);
 		}
 
-		throw new Error(`apply_patch parse error near line ${i + 1}: ${line}`);
+		const value = line.slice(1);
+		if (mode === "keep" && lastMode !== mode) {
+			if (insLines.length > 0 || delLines.length > 0) {
+				chunks.push({
+					origIndex: old.length - delLines.length,
+					delLines,
+					insLines,
+				});
+			}
+			delLines = [];
+			insLines = [];
+		}
+
+		if (mode === "delete") {
+			delLines.push(value);
+			old.push(value);
+		} else if (mode === "add") {
+			insLines.push(value);
+		} else {
+			old.push(value);
+		}
 	}
 
-	if (operations.length === 0) {
-		throw new Error("apply_patch parsed no operations");
+	if (insLines.length > 0 || delLines.length > 0) {
+		chunks.push({
+			origIndex: old.length - delLines.length,
+			delLines,
+			insLines,
+		});
 	}
 
-	return operations;
+	if (index < lines.length && lines[index] === "*** End of File") {
+		return {
+			nextChunkContext: old,
+			chunks,
+			endPatchIndex: index + 1,
+			eof: true,
+		};
+	}
+
+	if (index === origIndex) {
+		throw new DiffError(`Nothing in this section - index=${index} ${lines[index] ?? ""}`);
+	}
+
+	return {
+		nextChunkContext: old,
+		chunks,
+		endPatchIndex: index,
+		eof: false,
+	};
 }
 
-function executePatch({ cwd, patch }: { cwd: string; patch: string }): {
-	changedFiles: string[];
-	createdFiles: string[];
-	deletedFiles: string[];
-	movedFiles: string[];
+function parseAddFile({ state }: { state: ParserState }): PatchAction {
+	const lines: string[] = [];
+	while (
+		!parserIsDone({
+			state,
+			prefixes: ["*** End Patch", "*** Update File:", "*** Delete File:", "*** Add File:"],
+		})
+	) {
+		const value = parserReadStr({ state, prefix: "" });
+		if (!value.startsWith("+")) {
+			throw new DiffError(`Invalid Add File Line: ${value}`);
+		}
+		lines.push(value.slice(1));
+	}
+
+	return {
+		type: "add",
+		newFile: lines.join("\n"),
+		chunks: [],
+	};
+}
+
+function parseUpdateFile({ state, text }: { state: ParserState; text: string }): PatchAction {
+	const action: PatchAction = {
+		type: "update",
+		chunks: [],
+	};
+
+	const lines = text.split("\n");
+	let index = 0;
+
+	while (
+		!parserIsDone({
+			state,
+			prefixes: ["*** End Patch", "*** Update File:", "*** Delete File:", "*** Add File:", "*** End of File"],
+		})
+	) {
+		const defStr = parserReadStr({ state, prefix: "@@ " });
+		let sectionStr = "";
+		if (!defStr && state.index < state.lines.length && state.lines[state.index] === "@@") {
+			sectionStr = state.lines[state.index];
+			state.index += 1;
+		}
+
+		if (!(defStr || sectionStr || index === 0)) {
+			throw new DiffError(`Invalid Line:\n${state.lines[state.index]}`);
+		}
+
+		if (defStr.trim().length > 0) {
+			let found = false;
+
+			const exactAlreadySeen = lines.slice(0, index).some((line) => line === defStr);
+			if (!exactAlreadySeen) {
+				for (let i = index; i < lines.length; i++) {
+					if (lines[i] === defStr) {
+						index = i + 1;
+						found = true;
+						break;
+					}
+				}
+			}
+
+			if (!found) {
+				const trimAlreadySeen = lines.slice(0, index).some((line) => line.trim() === defStr.trim());
+				if (!trimAlreadySeen) {
+					for (let i = index; i < lines.length; i++) {
+						if (lines[i].trim() === defStr.trim()) {
+							index = i + 1;
+							state.fuzz += 1;
+							break;
+						}
+					}
+				}
+			}
+		}
+
+		const { nextChunkContext, chunks, endPatchIndex, eof } = peekNextSection({ lines: state.lines, index: state.index });
+		const nextChunkText = nextChunkContext.join("\n");
+		const { newIndex, fuzz } = findContext({
+			lines,
+			context: nextChunkContext,
+			start: index,
+			eof,
+		});
+
+		if (newIndex === -1) {
+			if (eof) {
+				throw new DiffError(`Invalid EOF Context ${index}:\n${nextChunkText}`);
+			}
+			throw new DiffError(`Invalid Context ${index}:\n${nextChunkText}`);
+		}
+
+		state.fuzz += fuzz;
+
+		for (const chunk of chunks) {
+			action.chunks.push({
+				origIndex: chunk.origIndex + newIndex,
+				delLines: chunk.delLines,
+				insLines: chunk.insLines,
+			});
+		}
+
+		index = newIndex + nextChunkContext.length;
+		state.index = endPatchIndex;
+	}
+
+	return action;
+}
+
+function parsePatchDocument({ text, originalFiles }: { text: string; originalFiles: Record<string, string> }): {
+	patch: Patch;
+	fuzz: number;
 } {
-	const operations = parsePatch({ patch });
+	const lines = text.trim().split("\n");
+	if (lines.length < 2 || !lines[0].startsWith("*** Begin Patch") || lines[lines.length - 1] !== "*** End Patch") {
+		throw new DiffError("Invalid patch text");
+	}
+
+	const state: ParserState = {
+		currentFiles: originalFiles,
+		lines,
+		index: 1,
+		patch: { actions: {} },
+		fuzz: 0,
+	};
+
+	while (!parserIsDone({ state, prefixes: ["*** End Patch"] })) {
+		const updatePath = normalizePatchPath({ path: parserReadStr({ state, prefix: "*** Update File: " }) });
+		if (updatePath) {
+			if (state.patch.actions[updatePath]) {
+				throw new DiffError(`Update File Error: Duplicate Path: ${updatePath}`);
+			}
+			const moveToRaw = parserReadStr({ state, prefix: "*** Move to: " });
+			const moveTo = moveToRaw ? normalizePatchPath({ path: moveToRaw }) : undefined;
+			if (!(updatePath in state.currentFiles)) {
+				throw new DiffError(`Update File Error: Missing File: ${updatePath}`);
+			}
+
+			const action = parseUpdateFile({ state, text: state.currentFiles[updatePath] });
+			action.movePath = moveTo;
+			state.patch.actions[updatePath] = action;
+			continue;
+		}
+
+		const deletePath = normalizePatchPath({ path: parserReadStr({ state, prefix: "*** Delete File: " }) });
+		if (deletePath) {
+			if (state.patch.actions[deletePath]) {
+				throw new DiffError(`Delete File Error: Duplicate Path: ${deletePath}`);
+			}
+			if (!(deletePath in state.currentFiles)) {
+				throw new DiffError(`Delete File Error: Missing File: ${deletePath}`);
+			}
+			state.patch.actions[deletePath] = {
+				type: "delete",
+				chunks: [],
+			};
+			continue;
+		}
+
+		const addPath = normalizePatchPath({ path: parserReadStr({ state, prefix: "*** Add File: " }) });
+		if (addPath) {
+			if (state.patch.actions[addPath]) {
+				throw new DiffError(`Add File Error: Duplicate Path: ${addPath}`);
+			}
+			state.patch.actions[addPath] = parseAddFile({ state });
+			continue;
+		}
+
+		throw new DiffError(`Unknown Line: ${state.lines[state.index]}`);
+	}
+
+	if (!parserStartsWith({ state, prefix: "*** End Patch" })) {
+		throw new DiffError("Missing End Patch");
+	}
+	state.index += 1;
+
+	return { patch: state.patch, fuzz: state.fuzz };
+}
+
+function identifyFilesNeeded({ patchText }: { patchText: string }): string[] {
+	const lines = patchText.trim().split("\n");
+	const files = new Set<string>();
+	for (const line of lines) {
+		if (line.startsWith("*** Update File: ")) {
+			files.add(normalizePatchPath({ path: line.slice("*** Update File: ".length) }));
+		}
+		if (line.startsWith("*** Delete File: ")) {
+			files.add(normalizePatchPath({ path: line.slice("*** Delete File: ".length) }));
+		}
+	}
+	return [...files];
+}
+
+function getUpdatedFile({ text, action, path }: { text: string; action: PatchAction; path: string }): string {
+	if (action.type !== "update") {
+		throw new DiffError(`Invalid action type for update: ${action.type}`);
+	}
+
+	const origLines = text.split("\n");
+	const destLines: string[] = [];
+	let origIndex = 0;
+	let destIndex = 0;
+
+	for (const chunk of action.chunks) {
+		if (chunk.origIndex > origLines.length) {
+			throw new DiffError(
+				`_get_updated_file: ${path}: chunk.orig_index ${chunk.origIndex} > len(lines) ${origLines.length}`,
+			);
+		}
+		if (origIndex > chunk.origIndex) {
+			throw new DiffError(
+				`_get_updated_file: ${path}: orig_index ${origIndex} > chunk.orig_index ${chunk.origIndex}`,
+			);
+		}
+
+		destLines.push(...origLines.slice(origIndex, chunk.origIndex));
+		const delta = chunk.origIndex - origIndex;
+		origIndex += delta;
+		destIndex += delta;
+
+		if (chunk.insLines.length > 0) {
+			destLines.push(...chunk.insLines);
+			destIndex += chunk.insLines.length;
+		}
+
+		origIndex += chunk.delLines.length;
+	}
+
+	destLines.push(...origLines.slice(origIndex));
+	const tailDelta = origLines.length - origIndex;
+	origIndex += tailDelta;
+	destIndex += tailDelta;
+
+	if (origIndex !== origLines.length) {
+		throw new DiffError(`Unexpected final orig_index for ${path}`);
+	}
+	if (destIndex !== destLines.length) {
+		throw new DiffError(`Unexpected final dest_index for ${path}`);
+	}
+
+	return destLines.join("\n");
+}
+
+function patchToCommit({ patch, originalFiles }: { patch: Patch; originalFiles: Record<string, string> }): Commit {
+	const commit: Commit = { changes: {} };
+
+	for (const [path, action] of Object.entries(patch.actions)) {
+		if (action.type === "delete") {
+			commit.changes[path] = {
+				type: "delete",
+				oldContent: originalFiles[path],
+			};
+			continue;
+		}
+
+		if (action.type === "add") {
+			commit.changes[path] = {
+				type: "add",
+				newContent: action.newFile ?? "",
+			};
+			continue;
+		}
+
+		const newContent = getUpdatedFile({ text: originalFiles[path], action, path });
+		commit.changes[path] = {
+			type: "update",
+			oldContent: originalFiles[path],
+			newContent,
+			movePath: action.movePath,
+		};
+	}
+
+	return commit;
+}
+
+function loadFiles({
+	paths,
+	openFile,
+}: {
+	paths: string[];
+	openFile: ({ path }: { path: string }) => string;
+}): Record<string, string> {
+	const files: Record<string, string> = {};
+	for (const path of paths) {
+		files[path] = openFile({ path });
+	}
+	return files;
+}
+
+function openFileAtPath({ cwd, path }: { cwd: string; path: string }): string {
+	const absolutePath = resolvePatchPath({ cwd, patchPath: path });
+	if (!existsSync(absolutePath)) {
+		throw new DiffError(`File not found: ${path}`);
+	}
+	return readFileSync(absolutePath, "utf8");
+}
+
+function writeFileAtPath({ cwd, path, content }: { cwd: string; path: string; content: string }): { created: boolean } {
+	const absolutePath = resolvePatchPath({ cwd, patchPath: path });
+	const created = !existsSync(absolutePath);
+	mkdirSync(dirname(absolutePath), { recursive: true });
+	writeFileSync(absolutePath, content, "utf8");
+	return { created };
+}
+
+function removeFileAtPath({ cwd, path }: { cwd: string; path: string }): void {
+	const absolutePath = resolvePatchPath({ cwd, patchPath: path });
+	if (!existsSync(absolutePath)) {
+		throw new DiffError(`File not found: ${path}`);
+	}
+	unlinkSync(absolutePath);
+}
+
+function executePatch({ cwd, patchText }: { cwd: string; patchText: string }): ExecutePatchResult {
+	if (!patchText.startsWith("*** Begin Patch")) {
+		throw new DiffError("Patch must start with '*** Begin Patch'");
+	}
+
+	const requiredFiles = identifyFilesNeeded({ patchText });
+	const originalFiles = loadFiles({
+		paths: requiredFiles,
+		openFile: ({ path }) => openFileAtPath({ cwd, path }),
+	});
+	const { patch, fuzz } = parsePatchDocument({ text: patchText, originalFiles });
+	const commit = patchToCommit({ patch, originalFiles });
 
 	const changedFiles = new Set<string>();
 	const createdFiles = new Set<string>();
 	const deletedFiles = new Set<string>();
 	const movedFiles = new Set<string>();
 
-	for (const operation of operations) {
-		if (operation.type === "add") {
-			const absolutePath = toAbsolutePath({ cwd, path: operation.path });
-			if (existsSync(absolutePath)) {
-				throw new Error(`apply_patch cannot add existing file: ${operation.path}`);
-			}
-
-			const file: FileLines = {
-				lines: operation.lines,
-				hasTrailingNewline: operation.lines.length > 0,
-			};
-			writeFileLines({ absolutePath, file });
-			createdFiles.add(operation.path);
-			changedFiles.add(operation.path);
+	for (const [path, change] of Object.entries(commit.changes)) {
+		if (change.type === "delete") {
+			removeFileAtPath({ cwd, path });
+			changedFiles.add(path);
+			deletedFiles.add(path);
 			continue;
 		}
 
-		if (operation.type === "delete") {
-			const absolutePath = toAbsolutePath({ cwd, path: operation.path });
-			if (!existsSync(absolutePath)) {
-				throw new Error(`apply_patch cannot delete missing file: ${operation.path}`);
+		if (change.type === "add") {
+			const { created } = writeFileAtPath({
+				cwd,
+				path,
+				content: change.newContent ?? "",
+			});
+			changedFiles.add(path);
+			if (created) {
+				createdFiles.add(path);
 			}
-			unlinkSync(absolutePath);
-			deletedFiles.add(operation.path);
-			changedFiles.add(operation.path);
 			continue;
 		}
 
-		const absolutePath = toAbsolutePath({ cwd, path: operation.path });
-		if (!existsSync(absolutePath)) {
-			throw new Error(`apply_patch cannot update missing file: ${operation.path}`);
+		if (change.newContent === undefined) {
+			throw new DiffError(`Update File Error: Missing new content for ${path}`);
 		}
 
-		if (operation.blocks.length > 0) {
-			const file = readFileLines({ absolutePath });
-			const updated = applyBlocks({ file, blocks: operation.blocks, path: operation.path });
-			writeFileLines({ absolutePath, file: updated });
-		}
-
-		changedFiles.add(operation.path);
-
-		if (operation.moveTo) {
-			const targetAbsolutePath = toAbsolutePath({ cwd, path: operation.moveTo });
-			if (existsSync(targetAbsolutePath)) {
-				throw new Error(`apply_patch cannot move to existing file: ${operation.moveTo}`);
+		if (change.movePath) {
+			const fromAbsolutePath = resolvePatchPath({ cwd, patchPath: path });
+			const toAbsolutePath = resolvePatchPath({ cwd, patchPath: change.movePath });
+			const destinationExisted = existsSync(toAbsolutePath);
+			if (destinationExisted && fromAbsolutePath !== toAbsolutePath) {
+				throw new DiffError(`Update File Error: Destination already exists: ${change.movePath}`);
 			}
 
-			mkdirSync(dirname(targetAbsolutePath), { recursive: true });
-			renameSync(absolutePath, targetAbsolutePath);
-			movedFiles.add(`${operation.path} -> ${operation.moveTo}`);
-			changedFiles.add(operation.moveTo);
+			mkdirSync(dirname(toAbsolutePath), { recursive: true });
+			writeFileSync(toAbsolutePath, change.newContent, "utf8");
+			if (fromAbsolutePath !== toAbsolutePath) {
+				if (!existsSync(fromAbsolutePath)) {
+					throw new DiffError(`Update File Error: Missing source file: ${path}`);
+				}
+				unlinkSync(fromAbsolutePath);
+			}
+
+			changedFiles.add(path);
+			changedFiles.add(change.movePath);
+			movedFiles.add(`${path} -> ${change.movePath}`);
+			if (!destinationExisted) {
+				createdFiles.add(change.movePath);
+			}
+			if (fromAbsolutePath !== toAbsolutePath) {
+				deletedFiles.add(path);
+			}
+			continue;
 		}
+
+		writeFileAtPath({ cwd, path, content: change.newContent });
+		changedFiles.add(path);
 	}
 
 	return {
@@ -424,10 +766,11 @@ function executePatch({ cwd, patch }: { cwd: string; patch: string }): {
 		createdFiles: [...createdFiles],
 		deletedFiles: [...deletedFiles],
 		movedFiles: [...movedFiles],
+		fuzz,
 	};
 }
 
-export default function codexCompatExtension(pi: ExtensionAPI) {
+export default function codexProfileExtension(pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		setCodexStatus({ ctx });
 	});
@@ -442,7 +785,7 @@ export default function codexCompatExtension(pi: ExtensionAPI) {
 		}
 
 		return {
-			systemPrompt: `${event.systemPrompt}\n${CODEX_PROFILE_APPENDIX}`,
+			systemPrompt: appendCodexProfile({ systemPrompt: event.systemPrompt }),
 		};
 	});
 
@@ -451,52 +794,31 @@ export default function codexCompatExtension(pi: ExtensionAPI) {
 		label: "apply_patch",
 		description:
 			"Apply a Codex-style patch. Input must be a single patch string using markers like *** Begin Patch, *** Update File:, @@, and *** End Patch.",
-		parameters: Type.Object({
-			patch: Type.String({
-				description:
-					"Patch text in Codex apply_patch format. Example headers: *** Begin Patch / *** Update File: path / @@ / *** End Patch",
-			}),
-		}),
+		parameters: APPLY_PATCH_PARAMETERS,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			if (signal?.aborted) {
 				throw new Error("apply_patch aborted");
 			}
 
-			const result = executePatch({ cwd: ctx.cwd, patch: params.patch });
+			const typedParams = params as { patch?: string };
+			if (!typedParams.patch || typeof typedParams.patch !== "string") {
+				throw new Error("apply_patch requires a string 'patch' parameter");
+			}
+
+			const result = executePatch({ cwd: ctx.cwd, patchText: typedParams.patch });
 			const summary = [
-				`Applied patch successfully.`,
+				"Applied patch successfully.",
 				`Changed files: ${result.changedFiles.length}`,
 				`Created files: ${result.createdFiles.length}`,
 				`Deleted files: ${result.deletedFiles.length}`,
 				`Moved files: ${result.movedFiles.length}`,
+				`Fuzz: ${result.fuzz}`,
 			].join("\n");
 
 			return {
 				content: [{ type: "text", text: summary }],
 				details: result,
 			};
-		},
-	});
-
-	pi.registerCommand("codex-mode", {
-		description: "Switch to best available Codex model and apply high-quality defaults. Usage: /codex-mode [medium|high|xhigh]",
-		handler: async (args, ctx) => {
-			const thinkingLevel = normalizeThinkingLevel({ args });
-			const modelSet = await setBestCodexModel({ pi, ctx });
-			pi.setThinkingLevel(thinkingLevel);
-			setCodexStatus({ ctx });
-
-			if (!ctx.hasUI) return;
-
-			if (modelSet) {
-				ctx.ui.notify(`Codex mode enabled (${thinkingLevel})`, "info");
-				return;
-			}
-
-			ctx.ui.notify(
-				"Could not activate a Codex model automatically. Check /login and available openai-codex models.",
-				"warning",
-			);
 		},
 	});
 }

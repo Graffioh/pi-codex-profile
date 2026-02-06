@@ -33,9 +33,6 @@
   "publishConfig": {
     "access": "public"
   },
-  "dependencies": {
-    "@sinclair/typebox": "^0.34.41"
-  },
   "devDependencies": {
     "typescript": "^5.9.3"
   }
