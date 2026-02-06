@@ -1,0 +1,42 @@
+{
+  "name": "pi-codex-profile",
+  "version": "1.0.0",
+  "pi": {
+    "extensions": ["./index.ts"]
+  },
+  "description": "Codex profile extension for pi coding agent (Codex model presets + apply_patch tool)",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-coding-agent",
+    "extension",
+    "codex",
+    "apply-patch",
+    "profile"
+  ],
+  "author": "Graffioh",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Graffioh/pi-codex-profile"
+  },
+  "homepage": "https://github.com/Graffioh/pi-codex-profile#readme",
+  "bugs": {
+    "url": "https://github.com/Graffioh/pi-codex-profile/issues"
+  },
+  "files": [
+    "index.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@sinclair/typebox": "^0.34.41"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}
