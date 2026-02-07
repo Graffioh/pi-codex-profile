@@ -5,6 +5,8 @@ import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-age
 const STATUS_KEY = "codex-profile";
 const CODEX_PROVIDER = "openai-codex";
 const PROFILE_MARKER = "## Codex Operating Profile (Pi)";
+const STRONG_DARK_BLUE = "\u001b[38;2;0;76;255m";
+const ANSI_RESET = "\u001b[0m";
 
 const CODEX_PROFILE_APPENDIX = `
 ${PROFILE_MARKER}
@@ -12,6 +14,7 @@ ${PROFILE_MARKER}
 Use this profile when a Codex model is active.
 
 ### General
+- Optimize for software engineering tasks (debugging, refactors, migrations, tests, CI), not general desktop workflows.
 - Default to shipping working code end-to-end in this turn (analyze -> implement -> verify), not plan-only responses.
 - If a dedicated tool exists for an action, use it instead of shell commands.
 - Prefer the dedicated \`apply_patch\` tool for focused file edits.
@@ -23,6 +26,7 @@ Use this profile when a Codex model is active.
 ### Autonomy and Persistence
 - Act as an autonomous senior engineer: gather context, implement, verify, and report outcomes in one pass when feasible.
 - Bias to action with reasonable assumptions; only ask clarifying questions when truly blocked.
+- For medium/large tasks, work in phases: discover -> implement -> verify, and checkpoint progress briefly between phases.
 - Avoid repetitive read/edit loops with no progress; if blocked, stop and state the blocker clearly.
 
 ### Code Quality
@@ -31,6 +35,8 @@ Use this profile when a Codex model is active.
 - Cover the root cause, not just a narrow symptom.
 - Preserve existing user changes; never revert unrelated modifications.
 - Avoid destructive git commands (for example \`git reset --hard\`, \`git checkout --\`) unless explicitly requested.
+- Avoid destructive operations (for example mass deletes, force pushes, destructive schema/data migrations) unless explicitly requested.
+- For irreversible/high-impact changes, ask for confirmation or choose the safest reversible path and state the assumption.
 - Do not hide failures with broad catches or silent fallbacks.
 - Keep type safety strong; avoid unnecessary casts.
 
@@ -42,11 +48,12 @@ Use this profile when a Codex model is active.
 
 ### Verification
 - Run relevant and fastest verification commands when feasible (targeted tests/lint/build checks).
+- Do not claim completion without evidence: changed files and verification outcomes.
 - If you could not run verification, state that explicitly.
 
 ### Final Response
 - Be concise and practical.
-- Always include: what changed, where (file paths), and what was verified.
+- Always include: what changed, where (file paths), what was verified (commands + outcomes), and any remaining risks.
 `;
 
 const APPLY_PATCH_PARAMETERS = {
@@ -129,7 +136,10 @@ function isCodexActive({ ctx }: { ctx: ExtensionContext }): boolean {
 
 function setCodexStatus({ ctx }: { ctx: ExtensionContext }): void {
 	if (!ctx.hasUI) return;
-	ctx.ui.setStatus(STATUS_KEY, isCodexActive({ ctx }) ? "Codex profile: ON" : undefined);
+	ctx.ui.setStatus(
+		STATUS_KEY,
+		isCodexActive({ ctx }) ? `${STRONG_DARK_BLUE}Codex profile${ANSI_RESET}` : undefined,
+	);
 }
 
 function appendCodexProfile({ systemPrompt }: { systemPrompt: string }): string {
